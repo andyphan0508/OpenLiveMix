@@ -15,8 +15,20 @@ struct OpenLiveMixApp: App {
             ContentView()
                 .environmentObject(mixer)
                 .frame(minWidth: 1280, minHeight: 780)
+                .navigationTitle(mixer.projectURL?.deletingPathExtension().lastPathComponent ?? "Untitled")
         }
         .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Project") { ProjectActions.new(mixer) }.keyboardShortcut("n")
+                Button("Open Project…") { ProjectActions.open(mixer) }.keyboardShortcut("o")
+                Button("Open Last Project") { ProjectActions.openLast(mixer) }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(ProjectActions.lastProjectPath == nil)
+            }
+            CommandGroup(replacing: .saveItem) {
+                Button("Save Project") { ProjectActions.save(mixer) }.keyboardShortcut("s")
+                Button("Save Project As…") { ProjectActions.saveAs(mixer) }.keyboardShortcut("s", modifiers: [.command, .shift])
+            }
             CommandMenu("Mix") {
                 Button("Cut") { mixer.transition(.cut) }.keyboardShortcut(.return, modifiers: .command)
                 Button("Fade") { mixer.transition(.fade) }.keyboardShortcut(.return, modifiers: [.command, .shift])

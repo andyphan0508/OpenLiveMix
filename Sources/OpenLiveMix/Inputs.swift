@@ -10,7 +10,11 @@ class Input: ObservableObject, Identifiable {
     @Published var name: String
     let kind: InputKind
     /// Set when the input carries sound; it is then a strip in the audio mixer.
-    var audio: AudioChannel?
+    var audio: AudioChannel? { didSet { applySavedAudio() } }
+    /// What the input was made from, so a project can recreate it (file path, device id, color hex).
+    var source = ""
+    /// Fader state from a loaded project; applied as soon as the audio strip exists (video audio attaches async).
+    private var savedAudio: (volume: Float, muted: Bool)?
     private let lock = NSLock()
     private var latest: CIImage?
 
@@ -25,11 +29,23 @@ class Input: ObservableObject, Identifiable {
     func frame(at hostTime: CFTimeInterval) -> CIImage? { lock.withLock { latest } }
 
     func stop() {}
+
+    func restoreAudio(volume: Float, muted: Bool) {
+        savedAudio = (volume, muted)
+        applySavedAudio()
+    }
+
+    private func applySavedAudio() {
+        guard let a = audio, let s = savedAudio else { return }
+        a.volume = s.volume
+        a.muted = s.muted
+    }
 }
 
 final class ColorInput: Input {
     init(_ color: NSColor, name: String = "Color") {
         super.init(name: name, kind: .color)
+        source = color.hexString
         let c = CIColor(color: color) ?? .black
         publish(CIImage(color: c).cropped(to: Canvas.rect))
     }
@@ -39,6 +55,7 @@ final class ImageInput: Input {
     init?(url: URL) {
         guard let img = CIImage(contentsOf: url) else { return nil }
         super.init(name: url.deletingPathExtension().lastPathComponent, kind: .image)
+        source = url.path
         publish(img)
     }
 }
@@ -58,11 +75,13 @@ final class VideoInput: Input {
         let item = AVPlayerItem(url: url)
         player = AVPlayer(playerItem: item)
         super.init(name: url.deletingPathExtension().lastPathComponent, kind: .video)
+        source = url.path
         item.add(output)
         player.actionAtItemEnd = .none
+        // queue: nil + async hop: an OperationQueue.main observer deadlocks the poster when the main queue isn't on the main thread (headless self-test).
         loopObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-        ) { [weak self] _ in self?.player.seek(to: .zero) }
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: nil
+        ) { [weak self] _ in DispatchQueue.main.async { self?.player.seek(to: .zero) } }
         Task { @MainActor in
             if let channel = await audioMixer.attachTap(to: item, name: self.name) {
                 self.audio = channel
@@ -112,6 +131,7 @@ final class CameraInput: Input {
     init?(device: AVCaptureDevice) {
         guard let input = try? AVCaptureDeviceInput(device: device) else { return nil }
         super.init(name: device.localizedName, kind: .camera)
+        source = device.uniqueID
         session.beginConfiguration()
         session.sessionPreset = .high
         let out = AVCaptureVideoDataOutput()
@@ -139,6 +159,7 @@ final class MicInput: Input {
     init?(device: AVCaptureDevice, audioMixer: AudioMixer) {
         guard let input = try? AVCaptureDeviceInput(device: device) else { return nil }
         super.init(name: device.localizedName, kind: .audio)
+        source = device.uniqueID
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
         let channel = audioMixer.addChannel(name: device.localizedName, format: format)
         audio = channel

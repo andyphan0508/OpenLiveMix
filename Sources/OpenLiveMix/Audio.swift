@@ -96,8 +96,8 @@ final class AudioMixer: ObservableObject {
             DispatchQueue.main.async { self.masterLevel = lvl }
         }
         configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-        ) { [weak self] _ in try? self?.engine.start() }
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in DispatchQueue.main.async { try? self?.engine.start() } }
         try? engine.start()
     }
 

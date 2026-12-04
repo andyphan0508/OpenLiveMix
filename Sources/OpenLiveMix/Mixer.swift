@@ -46,6 +46,7 @@ final class Mixer: ObservableObject {
     @Published private(set) var overlays: [UUID?] = [nil, nil, nil, nil]
     @Published private(set) var ftb = false
     @Published var duration = 0.5
+    @Published var projectURL: URL?
     @Published private(set) var stats = ""
     @Published private(set) var recording: Recorder?
     @Published private(set) var streaming: Streamer?

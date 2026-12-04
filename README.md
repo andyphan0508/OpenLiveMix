@@ -25,6 +25,7 @@ swift build && .build/debug/OpenLiveMix --selftest /tmp
 - **Live data**: Data Sources poll CSV/JSON from a file or URL (Google Sheets: *Publish to web → CSV*). Put tokens in title text:
   `{{Sheet.Score}}` is the current row, `{{Sheet.Score[2]}}` is row 2, `{{Sheet.Headline[*]}}` is all rows (for tickers).
 - **Audio mixer**: per-input strips (volume, mute, meter) → master → record/stream; headphone toggle to monitor locally.
+- **Projects** (File menu, like vMix presets): New ⌘N, Open ⌘O, Open Last ⇧⌘O, Save ⌘S, Save As ⇧⌘S. A `.olmproj` is plain JSON: inputs (file paths, device ids, title designs, fader/mute), data sources (with current row), Program/Preview, overlays, transition duration, master volume. Missing media is looked up next to the project file, so copying the folder to another Mac works; anything still missing is listed and the rest loads.
 - **Output**: Record (H.264 + AAC .mov in ~/Movies), Stream (RTMP via HaishinKit), External fullscreen on any display.
 
 ## Web API (vMix-style), port 8088

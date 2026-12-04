@@ -85,6 +85,25 @@ enum SelfTest {
         await wait(0.6)
         check(pixel(mixer, x: 960, y: 100) == [0, 0, 0], "fade to black")
 
+        // Project save → open into a fresh mixer.
+        let proj = dir.appendingPathComponent("show.olmproj")
+        do { try mixer.saveProject(to: proj) } catch { check(false, "save project: \(error)") }
+        let m2 = Mixer(apiPort: nil, startClock: false)
+        let missing = (try? m2.openProject(at: proj)) ?? ["<open failed>"]
+        let t2 = m2.inputs.first as? TitleInput
+        check(missing.isEmpty && m2.inputs.map(\.name) == ["Score", "Red"] && m2.inputs.map(\.kind) == [.title, .color], "project restores inputs")
+        check(t2?.template.elements.map(\.text) == title.template.elements.map(\.text) && t2?.template.elements[0].background == "#2A1F7AFF", "project restores title design and text")
+        check(m2.sources.first?.name == "Sheet" && m2.sources.first?.location == csv.path, "project restores data sources")
+        check(m2.number(of: m2.program) == 2 && m2.number(of: m2.preview) == 1 && m2.number(of: m2.overlays[0]) == 1, "project restores program, preview, overlay 1")
+        if var p = try? JSONDecoder().decode(Project.self, from: Data(contentsOf: proj)) {
+            p.inputs.append(.init(kind: "image", name: "Gone", source: "/nonexistent/logo.png"))
+            try? JSONEncoder().encode(p).write(to: proj)
+            let m3 = Mixer(apiPort: nil, startClock: false)
+            let miss = (try? m3.openProject(at: proj)) ?? []
+            check(miss.count == 1 && m3.inputs.count == 2 && m3.number(of: m3.program) == 2, "missing file is reported, the rest still loads")
+        }
+        check((try? m2.openProject(at: csv)) == nil && m2.inputs.count == 2, "opening a non-project file fails without clearing the show")
+
         failures += await audioAndRecording(dir, check)
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED", "— snapshots in", dir.path)
         return failures == 0 ? 0 : 1
@@ -126,6 +145,16 @@ enum SelfTest {
         let a = (try? await asset.loadTracks(withMediaType: .audio).count) ?? 0
         let d = (try? await asset.load(.duration).seconds) ?? 0
         c(v == 1 && a == 1 && abs(d - 2) < 0.5, "recording has video+audio, ~2 s (v\(v) a\(a) \(String(format: "%.2f", d))s)")
+
+        tone.audio?.volume = 0.5
+        tone.audio?.muted = true
+        let proj = dir.appendingPathComponent("audio.olmproj")
+        try? mixer.saveProject(to: proj)
+        let m2 = Mixer(apiPort: nil, startClock: false)
+        _ = try? m2.openProject(at: proj)
+        try? await Task.sleep(for: .seconds(1.5))
+        let ch = m2.inputs.first?.audio
+        c(ch?.volume == 0.5 && ch?.muted == true, "project restores fader + mute on video audio (attached async)")
         return fails
     }
 
