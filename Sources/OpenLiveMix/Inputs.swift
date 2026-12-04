@@ -1,8 +1,9 @@
 import AVFoundation
 import AppKit
 import CoreImage
+import ScreenCaptureKit
 
-enum InputKind: String { case color, image, video, camera, title, audio }
+enum InputKind: String { case color, image, video, camera, title, audio, screen }
 
 /// One source in the input list. Publishes its latest frame under a lock so the render thread can read it.
 class Input: ObservableObject, Identifiable {
@@ -10,13 +11,17 @@ class Input: ObservableObject, Identifiable {
     @Published var name: String
     let kind: InputKind
     /// Set when the input carries sound; it is then a strip in the audio mixer.
-    var audio: AudioChannel? { didSet { applySavedAudio() } }
+    var audio: AudioChannel? { didSet { applySavedAudio(); audio?.apply(settings.audio) } }
+    /// Position, layers, colour, key, audio FX. Edited on the main thread; the render thread reads a locked copy.
+    @Published var settings = InputSettings() { didSet { settingsChanged(from: oldValue) } }
     /// What the input was made from, so a project can recreate it (file path, device id, color hex).
     var source = ""
     /// Fader state from a loaded project; applied as soon as the audio strip exists (video audio attaches async).
     private var savedAudio: (volume: Float, muted: Bool)?
     private let lock = NSLock()
     private var latest: CIImage?
+    private var renderCopy = InputSettings()
+    private var keyCube: Data?
 
     init(name: String, kind: InputKind) {
         self.name = name
@@ -29,6 +34,24 @@ class Input: ObservableObject, Identifiable {
     func frame(at hostTime: CFTimeInterval) -> CIImage? { lock.withLock { latest } }
 
     func stop() {}
+
+    var renderSettings: InputSettings { lock.withLock { renderCopy } }
+
+    /// Source frame with colour correction and chroma key applied (crop, position and layers are applied by the Mixer).
+    func processed(at t: CFTimeInterval) -> CIImage? {
+        guard var img = frame(at: t) else { return nil }
+        let (s, cube) = lock.withLock { (renderCopy, keyCube) }
+        img = img.colorAdjusted(s.color)
+        if s.key.enabled, let cube { img = img.keyed(cube: cube) }
+        return img
+    }
+
+    private func settingsChanged(from old: InputSettings) {
+        let cube = settings.key.enabled ? (settings.key == old.key && keyCube != nil ? keyCube : KeyCube.make(settings.key)) : nil
+        let s = settings
+        lock.withLock { renderCopy = s; keyCube = cube }
+        if s.audio != old.audio { audio?.apply(s.audio) }
+    }
 
     func restoreAudio(volume: Float, muted: Bool) {
         savedAudio = (volume, muted)
@@ -47,7 +70,7 @@ final class ColorInput: Input {
         super.init(name: name, kind: .color)
         source = color.hexString
         let c = CIColor(color: color) ?? .black
-        publish(CIImage(color: c).cropped(to: Canvas.rect))
+        publish(CIImage(color: c))   // infinite; the mixer crops to the output canvas
     }
 }
 
@@ -81,7 +104,12 @@ final class VideoInput: Input {
         // queue: nil + async hop: an OperationQueue.main observer deadlocks the poster when the main queue isn't on the main thread (headless self-test).
         loopObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: nil
-        ) { [weak self] _ in DispatchQueue.main.async { self?.player.seek(to: .zero) } }
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.settings.loop { self.player.seek(to: .zero) } else { self.player.pause(); self.playing = false }
+            }
+        }
         Task { @MainActor in
             if let channel = await audioMixer.attachTap(to: item, name: self.name) {
                 self.audio = channel
@@ -107,7 +135,10 @@ final class VideoInput: Input {
         playing ? player.play() : player.pause()
     }
 
-    func restart() { player.seek(to: .zero) }
+    func restart() {
+        player.seek(to: .zero)
+        if !playing { togglePlay() }
+    }
 
     override func stop() {
         player.pause()
@@ -190,6 +221,55 @@ final class MicInput: Input {
     }
 
     override func stop() { session.stopRunning() }
+}
+
+/// Display capture via ScreenCaptureKit (needs Screen Recording permission).
+final class ScreenInput: Input {
+    private final class Sink: NSObject, SCStreamOutput {
+        var onFrame: (CVPixelBuffer) -> Void = { _ in }
+        func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+            guard type == .screen, sb.isValid,
+                  let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+                  (info[.status] as? Int).flatMap(SCFrameStatus.init) == .complete,
+                  let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+            onFrame(pb)
+        }
+    }
+
+    private let sink = Sink()
+    private var stream: SCStream?
+    private let queue = DispatchQueue(label: "screen", qos: .userInteractive)
+
+    /// Looks the display up asynchronously, so a project can recreate the input by id.
+    init(displayID: CGDirectDisplayID, name: String, fps: Double) {
+        super.init(name: name, kind: .screen)
+        source = String(displayID)
+        sink.onFrame = { [weak self] pb in self?.publish(CIImage(cvPixelBuffer: pb)) }
+        Task { @MainActor in
+            guard let d = await Self.displays().first(where: { $0.displayID == displayID }) else { return NSLog("Display \(displayID) not found") }
+            self.start(d, fps: fps)
+        }
+    }
+
+    private func start(_ display: SCDisplay, fps: Double) {
+        let cfg = SCStreamConfiguration()
+        let scale = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == display.displayID }?.backingScaleFactor ?? 2
+        cfg.width = Int(Double(display.width) * scale)
+        cfg.height = Int(Double(display.height) * scale)
+        cfg.minimumFrameInterval = CMTime(seconds: 1 / max(24, fps), preferredTimescale: 600)
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.queueDepth = 5
+        let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: nil)
+        try? s.addStreamOutput(sink, type: .screen, sampleHandlerQueue: queue)
+        s.startCapture { err in if let err { NSLog("Screen capture failed: \(err)") } }
+        stream = s
+    }
+
+    static func displays() async -> [SCDisplay] {
+        (try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true))?.displays ?? []
+    }
+
+    override func stop() { stream?.stopCapture() }
 }
 
 enum Devices {

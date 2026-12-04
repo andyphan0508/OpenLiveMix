@@ -27,10 +27,18 @@ final class DataSource: ObservableObject, Identifiable {
         self.interval = interval
     }
 
+    /// Excel: append #SheetName to pick a worksheet (default: the first one).
     var url: URL? {
         let s = location.trimmingCharacters(in: .whitespaces)
-        if s.hasPrefix("/") || s.hasPrefix("~") { return URL(fileURLWithPath: (s as NSString).expandingTildeInPath) }
+        if s.hasPrefix("/") || s.hasPrefix("~") { return URL(fileURLWithPath: (split(s).path as NSString).expandingTildeInPath) }
         return URL(string: s)
+    }
+
+    var sheet: String? { split(location.trimmingCharacters(in: .whitespaces)).sheet }
+
+    private func split(_ s: String) -> (path: String, sheet: String?) {
+        guard let r = s.range(of: "#", options: .backwards), !s[r.upperBound...].isEmpty else { return (s, nil) }
+        return (String(s[..<r.lowerBound]), String(s[r.upperBound...]).removingPercentEncoding)
     }
 
     func start() {
@@ -51,7 +59,7 @@ final class DataSource: ObservableObject, Identifiable {
             let (data, _) = try await Self.session.data(from: url)
             guard data != lastData else { return }
             lastData = data
-            let table = try Self.parse(data)
+            let table = try Self.parse(data, sheet: sheet)
             columns = table.columns
             rows = table.rows
             row = min(row, max(0, rows.count - 1))
@@ -87,7 +95,8 @@ final class DataSource: ObservableObject, Identifiable {
 
     struct ParseError: LocalizedError { var errorDescription: String? }
 
-    static func parse(_ data: Data) throws -> (columns: [String], rows: [[String]]) {
+    static func parse(_ data: Data, sheet: String? = nil) throws -> (columns: [String], rows: [[String]]) {
+        if XLSX.isZip(data) { return try XLSX.parse(data, sheet: sheet) }
         let trimmed = data.drop { $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 || $0 == 0xEF || $0 == 0xBB || $0 == 0xBF }
         if let first = trimmed.first, first == UInt8(ascii: "[") || first == UInt8(ascii: "{") {
             return try parseJSON(Data(trimmed))

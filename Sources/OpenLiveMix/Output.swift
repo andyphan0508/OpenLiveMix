@@ -6,8 +6,16 @@ import VideoToolbox
 
 private func hostCMTime(_ t: Double) -> CMTime { CMTime(seconds: t, preferredTimescale: 1_000_000_000) }
 
-/// Records Program (H.264 hardware encode) + master audio (AAC) to a .mov. Video and audio share the host clock.
+/// Records Program (hardware H.264/HEVC, or ProRes) + master audio (AAC) to a .mov. Video and audio share the host clock.
 final class Recorder {
+    enum Codec: String, CaseIterable {
+        case h264 = "H.264", hevc = "HEVC (H.265)", prores = "ProRes 422", proresHQ = "ProRes 422 HQ"
+        var type: AVVideoCodecType {
+            switch self { case .h264: .h264; case .hevc: .hevc; case .prores: .proRes422; case .proresHQ: .proRes422HQ }
+        }
+    }
+    struct SettingsError: LocalizedError { var errorDescription: String? }
+
     let url: URL
     let started = Date()
     private let writer: AVAssetWriter
@@ -17,18 +25,23 @@ final class Recorder {
     private let queue = DispatchQueue(label: "recorder")
     private var startTime: Double?
 
-    init(url: URL, audioFormat: AVAudioFormat) throws {
+    init(url: URL, format: VideoFormat, codec: Codec, audioFormat: AVAudioFormat) throws {
         self.url = url
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: 1920, AVVideoHeightKey: 1080,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 15_000_000,
-                AVVideoExpectedSourceFrameRateKey: Mixer.fps,
-                AVVideoMaxKeyFrameIntervalKey: Int(Mixer.fps * 2),
-            ],
-        ])
+        var video: [String: Any] = [AVVideoCodecKey: codec.type, AVVideoWidthKey: format.width, AVVideoHeightKey: format.height]
+        if codec == .h264 || codec == .hevc {
+            let bitsPerPixel = codec == .h264 ? 0.25 : 0.15   // ≈15 Mbps at 1080p30 for H.264
+            video[AVVideoCompressionPropertiesKey] = [
+                AVVideoAverageBitRateKey: Int(Double(format.width * format.height) * format.exactFPS * bitsPerPixel),
+                AVVideoExpectedSourceFrameRateKey: format.exactFPS,
+                AVVideoMaxKeyFrameIntervalKey: Int(format.exactFPS * 2),
+            ]
+        }
+        // AVAssetWriterInput raises an ObjC exception on unsupported settings; check first.
+        guard writer.canApply(outputSettings: video, forMediaType: .video) else {
+            throw SettingsError(errorDescription: "\(codec.rawValue) at \(format.width)×\(format.height) is not supported on this Mac.")
+        }
+        videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: video)
         videoIn.expectsMediaDataInRealTime = true
         audioIn = AVAssetWriterInput(mediaType: .audio, outputSettings: [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -88,7 +101,10 @@ final class Streamer: ObservableObject {
     private let feed: AsyncStream<Item>.Continuation
     private var pump: Task<Void, Never>?
 
-    init() {
+    let format: VideoFormat
+
+    init(format: VideoFormat) {
+        self.format = format
         stream = RTMPStream(connection: connection)
         (items, feed) = AsyncStream.makeStream(of: Item.self, bufferingPolicy: .bufferingNewest(120))
     }
@@ -97,9 +113,9 @@ final class Streamer: ObservableObject {
     func start(url: String, key: String, bitrate: Int) async {
         do {
             try await stream.setVideoSettings(VideoCodecSettings(
-                videoSize: CGSize(width: 1920, height: 1080), bitRate: bitrate,
+                videoSize: format.size, bitRate: bitrate,
                 profileLevel: kVTProfileLevel_H264_High_AutoLevel as String,
-                maxKeyFrameIntervalDuration: 2, expectedFrameRate: Mixer.fps))
+                maxKeyFrameIntervalDuration: 2, expectedFrameRate: format.exactFPS))
             try await stream.setAudioSettings(AudioCodecSettings(bitRate: 160_000))
             _ = try await connection.connect(url)
             _ = try await stream.publish(key)
@@ -124,7 +140,7 @@ final class Streamer: ObservableObject {
         var fmt: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fmt)
         guard let fmt else { return }
-        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: CMTimeScale(Mixer.fps)),
+        var timing = CMSampleTimingInfo(duration: CMTime(seconds: 1 / format.exactFPS, preferredTimescale: 90_000),
                                         presentationTimeStamp: hostCMTime(t), decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
         CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: fmt, sampleTiming: &timing, sampleBufferOut: &sb)
@@ -159,7 +175,7 @@ final class ExternalOutput {
         w.isReleasedWhenClosed = false
         w.collectionBehavior = [.fullScreenPrimary]
         let slot = mixer.programOut
-        w.contentView = MonitorView(fps: Int(Mixer.fps)) { slot.image }
+        w.contentView = MonitorView(fps: Int(mixer.format.fps.rounded())) { slot.image }
         w.setFrame(screen.frame, display: true)
         w.makeKeyAndOrderFront(nil)
         window = w

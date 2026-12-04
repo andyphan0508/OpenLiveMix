@@ -1,10 +1,6 @@
 import AppKit
 import CoreImage
 
-enum Canvas {
-    static let width = 1920.0, height = 1080.0
-    static let rect = CGRect(x: 0, y: 0, width: width, height: height)
-}
 
 /// One graphic element of a title. `text` may contain data tokens: {{Source.Column}}, {{Source.Column[2]}} (row), {{Source.Column[*]}} (all rows).
 struct TitleElement: Codable, Identifiable, Hashable {
@@ -63,6 +59,8 @@ final class TitleInput: Input {
     private var tickers: [(rect: CGRect, strip: CIImage, speed: Double)] = []
     private var lastResolved: [UUID: String] = [:]
     private let born = CACurrentMediaTime()
+    /// Output format; titles render at its full resolution (set by the Mixer).
+    var format = VideoFormat() { didSet { if format != oldValue { refresh(force: true) } } }
 
     init(template: TitleTemplate) {
         self.template = template
@@ -75,7 +73,7 @@ final class TitleInput: Input {
         for e in template.elements { resolved[e.id] = resolve(e.text) }
         guard force || resolved != lastResolved || staticLayer == nil else { return }
         lastResolved = resolved
-        let (layer, strips) = TitleRenderer.render(template, texts: resolved)
+        let (layer, strips) = TitleRenderer.render(template, texts: resolved, format: format)
         cacheLock.withLock { staticLayer = layer; tickers = strips }
     }
 
@@ -109,9 +107,11 @@ final class TitleInput: Input {
 }
 
 enum TitleRenderer {
-    /// Returns the static layer (canvas sized, transparent) and ticker strips with their rects in CI (bottom-left) coordinates.
-    static func render(_ t: TitleTemplate, texts: [UUID: String]) -> (CIImage, [(rect: CGRect, strip: CIImage, speed: Double)]) {
-        let img = draw(width: Int(Canvas.width), height: Int(Canvas.height)) { ctx in
+    /// Returns the static layer (output sized, transparent) and ticker strips with their rects in CI (bottom-left) pixels.
+    /// Element coordinates are in the 1920-wide design space and scaled to the output resolution.
+    static func render(_ t: TitleTemplate, texts: [UUID: String], format: VideoFormat) -> (CIImage, [(rect: CGRect, strip: CIImage, speed: Double)]) {
+        let k = Double(format.width) / Design.width
+        let img = draw(width: format.width, height: format.height, scale: k) { ctx in
             for e in t.elements {
                 let r = CGRect(x: e.x, y: e.y, width: e.w, height: e.h)
                 if let bg = NSColor(hex: e.background), bg.alphaComponent > 0 {
@@ -124,13 +124,13 @@ enum TitleRenderer {
         var strips: [(CGRect, CIImage, Double)] = []
         for e in t.elements where e.kind == .ticker {
             let str = attributed((texts[e.id] ?? "") + "      ", e)
-            let width = max(1, ceil(str.size().width))
-            let strip = draw(width: Int(width), height: Int(e.h)) { _ in
+            let width = max(1, ceil(str.size().width * k))
+            let strip = draw(width: Int(width), height: Int((e.h * k).rounded()), scale: k) { _ in
                 let sz = str.size()
                 str.draw(at: CGPoint(x: 0, y: (e.h - sz.height) / 2))
             }
-            let rect = CGRect(x: e.x, y: Canvas.height - e.y - e.h, width: e.w, height: e.h)
-            strips.append((rect, CIImage(cgImage: strip), e.speed))
+            let rect = CGRect(x: e.x * k, y: Double(format.height) - (e.y + e.h) * k, width: e.w * k, height: e.h * k)
+            strips.append((rect, CIImage(cgImage: strip), e.speed * k))
         }
         return (CIImage(cgImage: img), strips)
     }
@@ -153,11 +153,11 @@ enum TitleRenderer {
     }
 
     /// Top-left-origin drawing into a transparent bitmap.
-    static func draw(width: Int, height: Int, _ body: (CGContext) -> Void) -> CGImage {
+    static func draw(width: Int, height: Int, scale: Double = 1, _ body: (CGContext) -> Void) -> CGImage {
         let cg = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         cg.translateBy(x: 0, y: CGFloat(height))
-        cg.scaleBy(x: 1, y: -1)
+        cg.scaleBy(x: scale, y: -scale)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
         body(cg)

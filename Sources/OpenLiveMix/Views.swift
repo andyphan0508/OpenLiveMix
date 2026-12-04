@@ -40,6 +40,24 @@ struct Monitor: NSViewRepresentable {
     func updateNSView(_ v: MonitorView, context: Context) {}
 }
 
+/// Preview for sheets: a Metal view inside a SwiftUI sheet draws but never reaches the screen, so sheets get a CGImage instead.
+struct SheetMonitor: View {
+    var fps = 15.0
+    var height: CGFloat = 540   // pixel height the frame is rendered at
+    let source: () -> CIImage?
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1 / fps)) { _ in
+            if let img = source(), img.extent.height > 0, !img.extent.isInfinite,
+               let cg = GPU.context.createCGImage(img.transformed(by: .init(scaleX: height / img.extent.height, y: height / img.extent.height)),
+                                                  from: img.extent.applying(.init(scaleX: height / img.extent.height, y: height / img.extent.height)).integral) {
+                Image(decorative: cg, scale: 1).resizable().scaledToFit()
+            } else {
+                Color.black
+            }
+        }
+    }
+}
+
 extension CIImage {
     func fitted(to size: CGSize) -> CIImage {
         let e = extent
@@ -54,12 +72,14 @@ extension CIImage {
 // MARK: - Main window
 
 enum Sheet: Identifiable {
-    case title(TitleInput), sources, stream
+    case title(TitleInput), settings(Input), sources, stream, format
     var id: String {
         switch self {
         case .title(let t): t.id.uuidString
+        case .settings(let i): "settings-" + i.id.uuidString
         case .sources: "sources"
         case .stream: "stream"
+        case .format: "format"
         }
     }
 }
@@ -71,9 +91,9 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
-                MonitorPane(label: "PREVIEW", name: name(mixer.preview), tint: .orange) { mixer.previewOut.image }
+                MonitorPane(label: "PREVIEW", name: name(mixer.preview), tint: .orange, aspect: aspect) { mixer.previewOut.image }
                 TransitionColumn()
-                MonitorPane(label: "PROGRAM", name: name(mixer.program), tint: .green) { mixer.programOut.image }
+                MonitorPane(label: "PROGRAM", name: name(mixer.program), tint: .green, aspect: aspect) { mixer.programOut.image }
             }
             HStack(alignment: .top, spacing: 8) {
                 InputGrid(sheet: $sheet)
@@ -89,9 +109,13 @@ struct ContentView: View {
             case .title(let t): TitleEditor(title: t).environmentObject(mixer)
             case .sources: DataSourcesSheet().environmentObject(mixer)
             case .stream: StreamSheet().environmentObject(mixer)
+            case .settings(let i): InputSettingsSheet(input: i).environmentObject(mixer)
+            case .format: FormatSheet().environmentObject(mixer)
             }
         }
     }
+
+    private var aspect: Double { Double(mixer.format.width) / Double(mixer.format.height) }
 
     private func name(_ id: UUID?) -> String {
         guard let n = mixer.number(of: id) else { return "—" }
@@ -101,6 +125,7 @@ struct ContentView: View {
 
 struct MonitorPane: View {
     let label: String, name: String, tint: Color
+    var aspect = 16.0 / 9
     let source: () -> CIImage?
     var body: some View {
         VStack(spacing: 0) {
@@ -112,7 +137,7 @@ struct MonitorPane: View {
             .font(.system(size: 12))
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(tint.opacity(0.85))
-            Monitor(source: source).aspectRatio(16 / 9, contentMode: .fit)
+            Monitor(source: source).aspectRatio(aspect, contentMode: .fit)
         }
         .border(tint, width: 2)
     }
@@ -121,6 +146,24 @@ struct MonitorPane: View {
 struct TransitionColumn: View {
     @EnvironmentObject var mixer: Mixer
     var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            buttons.frame(width: 90)
+            VStack(spacing: 4) {
+                Text("T-Bar").font(.caption2).foregroundStyle(.secondary)
+                Fader(value: Binding(get: { Float(mixer.tbar) }, set: { mixer.setTBar(Double($0)) }))
+                    .frame(maxHeight: 220)
+                Menu(mixer.tbarKind.rawValue) {
+                    ForEach(TransitionKind.allCases.filter { $0 != .cut }, id: \.self) { k in Button(k.rawValue) { mixer.tbarKind = k } }
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).font(.caption2).fixedSize()
+                Spacer()
+            }
+            .frame(width: 40)
+            .help("Drag to the top to take Preview to Program by hand")
+        }
+    }
+
+    private var buttons: some View {
         VStack(spacing: 6) {
             ForEach(TransitionKind.allCases, id: \.self) { k in
                 Button(k.rawValue) { mixer.transition(k) }.buttonStyle(MixButton())
@@ -137,7 +180,6 @@ struct TransitionColumn: View {
             }
             Spacer()
         }
-        .frame(width: 96)
     }
 }
 
@@ -186,6 +228,7 @@ struct InputTile: View {
                 Text(input.name).lineLimit(1)
                 Spacer()
                 Menu {
+                    Button("Input Settings…") { sheet = .settings(input) }
                     if let t = input as? TitleInput { Button("Edit Title…") { sheet = .title(t) } }
                     if let v = input as? VideoInput { Button("Restart") { v.restart() } }
                     Button("Remove", role: .destructive) { mixer.remove(input) }
@@ -200,13 +243,14 @@ struct InputTile: View {
                 if input.kind == .audio, let ch = input.audio {
                     LevelBar(channel: ch).padding(20)
                 } else {
-                    Monitor(fps: 15) { [weak input] in input?.frame(at: CACurrentMediaTime()) }
+                    Monitor(fps: 15) { [weak input, mixer] in input.flatMap { mixer.inputImage($0.id, at: CACurrentMediaTime()) } }
                 }
             }
             .aspectRatio(16 / 9, contentMode: .fit)
             .background(Color.black)
             .contentShape(Rectangle())
-            .onTapGesture { mixer.setPreview(input.id) }
+            .onTapGesture(count: 2) { sheet = .settings(input) }
+            .simultaneousGesture(TapGesture().onEnded { mixer.setPreview(input.id) })
 
             HStack(spacing: 3) {
                 ForEach(0..<4, id: \.self) { i in
@@ -351,6 +395,8 @@ struct BottomBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            Button { sheet = .format } label: { Text(mixer.format.label).monospacedDigit() }
+                .buttonStyle(BarButton()).help("Project format: resolution, frame rate, scan")
             AddInputMenu()
             Button { toggleRecording() } label: {
                 HStack {
@@ -382,6 +428,8 @@ struct BottomBar: View {
             .background(externalOn ? Color.green : Color(white: 0.22)).clipShape(RoundedRectangle(cornerRadius: 4))
 
             Button { sheet = .sources } label: { Label("Data Sources", systemImage: "tablecells") }.buttonStyle(BarButton())
+            Button { if let u = mixer.snapshot() { NSWorkspace.shared.activateFileViewerSelecting([u]) } } label: { Image(systemName: "camera") }
+                .buttonStyle(BarButton()).help("Snapshot: save the Program frame to Pictures")
 
             Spacer()
             if let api = mixer.api {
@@ -441,8 +489,14 @@ struct BarButton: ButtonStyle {
 
 struct AddInputMenu: View {
     @EnvironmentObject var mixer: Mixer
+    @State private var displays: [(id: CGDirectDisplayID, name: String)] = []
     var body: some View {
         Menu {
+            Menu("Screen Capture") {
+                ForEach(displays, id: \.id) { d in
+                    Button(d.name) { mixer.add(ScreenInput(displayID: d.id, name: d.name, fps: mixer.format.fps)) }
+                }
+            }
             Menu("Camera") {
                 ForEach(Devices.cameras(), id: \.uniqueID) { d in
                     Button(d.localizedName) { if let i = CameraInput(device: d) { mixer.add(i) } }
@@ -476,6 +530,12 @@ struct AddInputMenu: View {
                 }
             }
         } label: { Label("Add Input", systemImage: "plus") }
+        .onAppear {
+            // NSScreen, not ScreenCaptureKit: listing must not trigger the Screen Recording prompt at launch.
+            displays = NSScreen.screens.compactMap { sc in
+                (sc.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID).map { ($0, sc.localizedName) }
+            }
+        }
         .menuStyle(.borderlessButton).fixedSize()
         .padding(.horizontal, 10).padding(.vertical, 5)
         .background(Color(white: 0.22)).clipShape(RoundedRectangle(cornerRadius: 4))
@@ -526,8 +586,8 @@ struct TitleEditor: View {
                 .frame(width: 200)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Monitor { [weak title] in
-                        let bg = CIImage(color: CIColor(red: 0.2, green: 0.2, blue: 0.2)).cropped(to: Canvas.rect)
+                    SheetMonitor { [weak title] in
+                        let bg = CIImage(color: CIColor(red: 0.2, green: 0.2, blue: 0.2)).cropped(to: title?.format.rect ?? .zero)
                         return title?.frame(at: CACurrentMediaTime())?.composited(over: bg) ?? bg
                     }
                     .aspectRatio(16 / 9, contentMode: .fit)
@@ -641,7 +701,7 @@ struct DataSourcesSheet: View {
                 Text("Data Sources").font(.title2.bold())
                 Spacer()
                 Button("Add File…") {
-                    for url in openPanel([.commaSeparatedText, .json, .plainText]) {
+                    for url in openPanel([.commaSeparatedText, .json, .plainText, UTType(filenameExtension: "xlsx")!]) {
                         mixer.addSource(DataSource(name: uniqueName(url.deletingPathExtension().lastPathComponent), location: url.path, interval: 1))
                     }
                 }
@@ -650,7 +710,7 @@ struct DataSourcesSheet: View {
                 }
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-            Text("CSV or JSON, from a local file or URL (Google Sheets: File → Share → Publish to web → CSV). Titles pick values up with {{Name.Column}}; changes go on air on the next poll.")
+            Text("Excel (.xlsx), CSV or JSON, from a local file or URL (Google Sheets: File → Share → Publish to web → CSV). Excel: add #SheetName after the path to pick a sheet; saving in Excel updates titles on the next poll. Titles pick values up with {{Name.Column}}. Clocks: {{Time}}, {{Date}}, {{CountdownTo:19:30}}.")
                 .font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 VStack(spacing: 10) { ForEach(mixer.sources) { SourceRow(source: $0) } }

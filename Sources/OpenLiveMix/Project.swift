@@ -16,6 +16,8 @@ struct Project: Codable {
         var title: TitleTemplate?
         var volume: Float?
         var muted: Bool?
+        var id: UUID?                    // layers reference inputs by this id
+        var settings: InputSettings?
     }
     struct SourceItem: Codable {
         var name: String
@@ -31,6 +33,7 @@ struct Project: Codable {
     var overlays: [Int?]
     var duration: Double
     var masterVolume: Float
+    var format: VideoFormat?
 }
 
 extension Mixer {
@@ -39,11 +42,12 @@ extension Mixer {
         return Project(
             inputs: inputs.map { i in
                 Project.InputItem(kind: i.kind.rawValue, name: i.name, source: i.source,
-                                  title: (i as? TitleInput)?.template, volume: i.audio?.volume, muted: i.audio?.muted)
+                                  title: (i as? TitleInput)?.template, volume: i.audio?.volume, muted: i.audio?.muted,
+                                  id: i.id, settings: i.settings)
             },
             sources: sources.map { .init(name: $0.name, location: $0.location, interval: $0.interval, row: $0.row) },
             program: index(program), preview: index(preview), overlays: overlays.map(index),
-            duration: duration, masterVolume: audio.masterVolume)
+            duration: duration, masterVolume: audio.masterVolume, format: format)
     }
 
     func saveProject(to url: URL) throws {
@@ -68,6 +72,7 @@ extension Mixer {
     func openProject(at url: URL) throws -> [String] {
         let p = try JSONDecoder().decode(Project.self, from: Data(contentsOf: url))   // decode before clearing anything
         clearProject()
+        if let f = p.format { setFormat(f) }
         var missing: [String] = []
         let dir = url.deletingLastPathComponent()
 
@@ -88,6 +93,15 @@ extension Mixer {
                 missing.append("\(item.name) (\(item.kind): \(item.source))")
             }
             created.append(input)
+        }
+
+        // Settings last: layers point at saved ids, remapped to the new inputs.
+        var newID: [UUID: UUID] = [:]
+        for (item, input) in zip(p.inputs, created) { if let old = item.id, let input { newID[old] = input.id } }
+        for (item, input) in zip(p.inputs, created) {
+            guard var st = item.settings, let input else { continue }
+            for i in st.layers.indices { st.layers[i].input = st.layers[i].input.flatMap { newID[$0] } }
+            input.settings = st
         }
 
         let id = { (i: Int?) in i.flatMap { created.indices.contains($0) ? created[$0]?.id : nil } }
@@ -116,6 +130,7 @@ extension Mixer {
         case .title: return item.title.map { TitleInput(template: $0) }
         case .camera: return AVCaptureDevice(uniqueID: item.source).flatMap { CameraInput(device: $0) }
         case .audio: return AVCaptureDevice(uniqueID: item.source).flatMap { MicInput(device: $0, audioMixer: audio) }
+        case .screen: return CGDirectDisplayID(item.source).map { ScreenInput(displayID: $0, name: item.name, fps: format.fps) }
         case nil: return nil
         }
     }

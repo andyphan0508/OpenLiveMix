@@ -91,6 +91,30 @@ extension Mixer {
         case "fade": transition(.fade, duration: dur, to: target?.id)
         case "wipe": transition(.wipe, duration: dur, to: target?.id)
         case "slide": transition(.slide, duration: dur, to: target?.id)
+        case "zoom": transition(.zoom, duration: dur, to: target?.id)
+        case "setfader":   // T-bar, 0…255 like vMix
+            guard let v = Double(value) else { return fail("Value 0-255 required") }
+            setTBar(v / 255)
+        case "setpanx", "setpany", "setzoom", "setalpha", "setrotation":
+            guard let target, let v = Double(value) else { return fail("Input and numeric Value required") }
+            switch fn {
+            case "setpanx": target.settings.placement.x = v
+            case "setpany": target.settings.placement.y = v
+            case "setzoom": target.settings.placement.z = max(0, v)
+            case "setrotation": target.settings.placement.rotation = v
+            default: target.settings.placement.alpha = max(0, min(255, v)) / 255
+            }
+        case "setmultiviewoverlay":   // Value=layer,input (layer 1-10)
+            let parts = value.split(separator: ",", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+            guard let target, parts.count == 2, let n = Int(parts[0]), (1...InputSettings.maxLayers).contains(n) else { return fail("Value=layer,input required") }
+            let src = input(parts[1])
+            while target.settings.layers.count < n { target.settings.layers.append(Layer()) }
+            target.settings.layers[n - 1].input = src?.id
+        case "multiviewoverlayon", "multiviewoverlayoff", "multiviewoverlay":
+            guard let target, let n = Int(value), target.settings.layers.indices.contains(n - 1) else { return fail("Input and Value=layer required") }
+            target.settings.layers[n - 1].visible = fn == "multiviewoverlayon" ? true : fn == "multiviewoverlayoff" ? false : !target.settings.layers[n - 1].visible
+        case "snapshot":
+            guard snapshot(to: value.isEmpty ? nil : URL(fileURLWithPath: value)) != nil else { return fail("Snapshot failed") }
         case "cutdirect", "activeinput":
             guard let target else { return fail("Input not found") }
             setProgram(target.id)
@@ -109,6 +133,15 @@ extension Mixer {
                 guard let ch = target?.audio else { return fail("Input has no audio") }
                 ch.volume = level
             }
+        case "setgain":   // dB
+            guard let target, let v = Double(value) else { return fail("Input and Value (dB) required") }
+            target.settings.audio.gain = max(-24, min(24, v))
+        case "setbalance":
+            guard let target, let v = Double(value) else { return fail("Input and Value -1..1 required") }
+            target.settings.audio.pan = max(-1, min(1, v))
+        case "audioautoon", "audioautooff":
+            guard let target else { return fail("Input not found") }
+            target.settings.audio.followVideo = fn == "audioautoon"
         case "audioon", "audiooff", "audio":
             guard let ch = target?.audio else { return fail("Input has no audio") }
             ch.muted = fn == "audiooff" ? true : fn == "audioon" ? false : !ch.muted

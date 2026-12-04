@@ -49,7 +49,7 @@ final class AudioRing {
     }
 }
 
-/// One mixer strip: source node (pulls from the ring) → strip mixer (volume/mute, metered) → master.
+/// One mixer strip: source node (pulls from the ring) → EQ (+gain) → compressor → strip mixer (volume/mute/pan, metered) → master.
 final class AudioChannel: ObservableObject, Identifiable {
     let id = UUID()
     @Published var name: String
@@ -59,6 +59,10 @@ final class AudioChannel: ObservableObject, Identifiable {
     let ring: AudioRing
     let source: AVAudioSourceNode
     let strip = AVAudioMixerNode()
+    let eq = AVAudioUnitEQ(numberOfBands: 3)
+    let compressor = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+        componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_DynamicsProcessor,
+        componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
 
     init(name: String, format: AVAudioFormat) {
         self.name = name
@@ -71,6 +75,21 @@ final class AudioChannel: ObservableObject, Identifiable {
     }
 
     func apply() { strip.outputVolume = muted ? 0 : volume * volume }  // squared: slider feels like a fader
+
+    func apply(_ fx: AudioFX) {
+        eq.globalGain = Float(fx.gain)
+        let bands: [(AVAudioUnitEQFilterType, Float, Double)] = [(.lowShelf, 120, fx.eqLow), (.parametric, 1000, fx.eqMid), (.highShelf, 8000, fx.eqHigh)]
+        for (b, (type, freq, gain)) in zip(eq.bands, bands) {
+            b.filterType = type
+            b.frequency = freq
+            b.bandwidth = 1.5
+            b.gain = Float(gain)
+            b.bypass = gain == 0
+        }
+        strip.pan = Float(fx.pan)
+        compressor.bypass = !fx.compressor
+        AudioUnitSetParameter(compressor.audioUnit, kDynamicsProcessorParam_Threshold, kAudioUnitScope_Global, 0, AudioUnitParameterValue(fx.threshold), 0)
+    }
 }
 
 final class AudioMixer: ObservableObject {
@@ -105,9 +124,11 @@ final class AudioMixer: ObservableObject {
 
     func addChannel(name: String, format: AVAudioFormat) -> AudioChannel {
         let ch = AudioChannel(name: name, format: format)
-        engine.attach(ch.source)
-        engine.attach(ch.strip)
-        engine.connect(ch.source, to: ch.strip, format: format)
+        for n in [ch.source, ch.eq, ch.compressor, ch.strip] { engine.attach(n) }
+        engine.connect(ch.source, to: ch.eq, format: format)
+        engine.connect(ch.eq, to: ch.compressor, format: format)
+        engine.connect(ch.compressor, to: ch.strip, format: format)
+        ch.apply(AudioFX())
         engine.connect(ch.strip, to: master, format: nil)
         ch.strip.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak ch] buf, _ in
             let lvl = Self.peak(buf)
@@ -121,8 +142,7 @@ final class AudioMixer: ObservableObject {
 
     func remove(_ ch: AudioChannel) {
         ch.strip.removeTap(onBus: 0)
-        engine.detach(ch.source)
-        engine.detach(ch.strip)
+        for n in [ch.source, ch.eq, ch.compressor, ch.strip] { engine.detach(n) }
         channels.removeAll { $0 === ch }
     }
 
