@@ -142,6 +142,13 @@ extension Mixer {
         case "audioautoon", "audioautooff":
             guard let target else { return fail("Input not found") }
             target.settings.audio.followVideo = fn == "audioautoon"
+        case "solo", "soloon", "solooff":
+            guard let ch = target?.audio else { return fail("Input has no audio") }
+            ch.solo = fn == "soloon" ? true : fn == "solooff" ? false : !ch.solo
+        case "audiobuson", "audiobusoff", "audiobus":   // Value=M (Master is the only bus)
+            guard let target, target.audio != nil else { return fail("Input has no audio") }
+            guard value.isEmpty || value.uppercased() == "M" else { return fail("Only bus M (Master) exists") }
+            target.settings.audio.toMaster = fn == "audiobuson" ? true : fn == "audiobusoff" ? false : !target.settings.audio.toMaster
         case "audioon", "audiooff", "audio":
             guard let ch = target?.audio else { return fail("Input has no audio") }
             ch.muted = fn == "audiooff" ? true : fn == "audioon" ? false : !ch.muted
@@ -176,7 +183,10 @@ extension Mixer {
         for (i, input) in inputs.enumerated() {
             let type = input.kind.rawValue.capitalized
             var attrs = "key=\"\(input.id.uuidString)\" number=\"\(i + 1)\" type=\"\(type)\" title=\"\(esc(input.name))\""
-            if let ch = input.audio { attrs += " muted=\"\(ch.muted ? "True" : "False")\" volume=\"\(Int(ch.volume * ch.volume * 100))\"" }
+            if let ch = input.audio {
+                attrs += " muted=\"\(ch.muted ? "True" : "False")\" volume=\"\(Int(ch.volume * ch.volume * 100))\""
+                attrs += " solo=\"\(ch.solo ? "True" : "False")\" audiobusses=\"\(input.settings.audio.toMaster ? "M" : "")\""
+            }
             x += "<input \(attrs)>\(esc(input.name))"
             if let t = input as? TitleInput {
                 for (j, e) in t.template.elements.enumerated() where e.kind != .box {
@@ -195,7 +205,7 @@ extension Mixer {
     }
 
     static func defaultRecordingURL() -> URL {
-        let dir = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
+        let dir = RecordSettings.saved.directory
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH.mm.ss"
         return dir.appendingPathComponent("OpenLiveMix \(f.string(from: Date())).mov")

@@ -83,6 +83,7 @@ struct InputSettingsSheet: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Audio follows video (on while on air, muted otherwise)", isOn: $input.settings.audio.followVideo)
+                Toggle("Send to Master (program, recording, stream)", isOn: $input.settings.audio.toMaster)
                 SliderRow("Gain dB", $input.settings.audio.gain, -24...24, digits: 1)
                 SliderRow("Pan L/R", $input.settings.audio.pan, -1...1)
                 Text("Equaliser").font(.headline).padding(.top, 6)
@@ -92,7 +93,7 @@ struct InputSettingsSheet: View {
                 Text("Dynamics").font(.headline).padding(.top, 6)
                 Toggle("Compressor", isOn: $input.settings.audio.compressor)
                 SliderRow("Threshold dB", $input.settings.audio.threshold, -60...0, digits: 0)
-                Button("Reset Audio") { input.settings.audio = AudioFX(followVideo: input.settings.audio.followVideo) }
+                Button("Reset Audio") { input.settings.audio = AudioFX(followVideo: input.settings.audio.followVideo, master: input.settings.audio.master) }
             }
         }
     }
@@ -211,7 +212,6 @@ struct FormatSheet: View {
     @EnvironmentObject var mixer: Mixer
     @Environment(\.dismiss) private var dismiss
     @State private var f = VideoFormat()
-    @AppStorage("recordCodec") private var codec = Recorder.Codec.h264.rawValue
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -231,9 +231,6 @@ struct FormatSheet: View {
                     ForEach(VideoFormat.rates.filter { !f.interlaced || $0 <= 30 }, id: \.self) { r in
                         Text(f.interlaced ? "\(VideoFormat.rateLabel(r)) fps · \(VideoFormat.rateLabel(r * 2)) fields/s" : "\(VideoFormat.rateLabel(r)) fps").tag(r)
                     }
-                }
-                Picker("Recording codec", selection: $codec) {
-                    ForEach(Recorder.Codec.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
                 }
             }
             Text("Output: \(f.label)").font(.headline)
@@ -259,5 +256,78 @@ struct FormatSheet: View {
         .frame(width: 520)
         .onAppear { f = mixer.format }
         .onChange(of: f.interlaced) { _, i in if i && f.fps > 30 { f.fps = f.fps / 2 } }
+    }
+}
+
+// MARK: - Recording settings (vMix Settings → Recording)
+
+struct RecordSheet: View {
+    @EnvironmentObject var mixer: Mixer
+    @Environment(\.dismiss) private var dismiss
+    @State private var r = RecordSettings.saved
+
+    var body: some View {
+        let f = mixer.format
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recording").font(.title2.bold())
+            Form {
+                Picker("Codec", selection: $r.codec) {
+                    ForEach(Recorder.Codec.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                Picker("Resolution", selection: $r.height) {
+                    Text(verbatim: "Project (\(f.width)×\(f.height))").tag(Int?.none)
+                    ForEach(RecordSettings.heights.filter { $0 != f.height }, id: \.self) { h in
+                        let w = RecordSettings(height: h).size(for: f).w
+                        Text(verbatim: "\(w)×\(h)" + (h > f.height ? " (upscaled)" : "")).tag(Optional(h))
+                    }
+                }
+                Picker("Frame rate", selection: $r.fps) {
+                    Text("Project (\(VideoFormat.rateLabel(f.fps)) fps)").tag(Double?.none)
+                    ForEach(VideoFormat.rates.filter { $0 < f.fps }, id: \.self) { v in Text("\(VideoFormat.rateLabel(v)) fps").tag(Optional(v)) }
+                }
+                if r.codec == .h264 || r.codec == .hevc {
+                    Toggle("Automatic video bitrate", isOn: Binding(get: { r.videoMbps == nil },
+                                                                     set: { r.videoMbps = $0 ? nil : Double(r.bitrate(for: f)) / 1e6 }))
+                    if r.videoMbps != nil {
+                        TextField("Video bitrate (Mbps)", value: Binding(get: { r.videoMbps ?? 10 }, set: { r.videoMbps = max(0.5, min(400, $0)) }),
+                                  format: .number.precision(.fractionLength(1)))
+                    }
+                } else {
+                    LabeledContent("Video bitrate", value: "Fixed by ProRes")
+                }
+                Picker("Audio (AAC)", selection: $r.audioKbps) {
+                    ForEach(RecordSettings.audioRates, id: \.self) { Text("\($0) kbps").tag($0) }
+                }
+                LabeledContent("Folder") {
+                    HStack {
+                        Text(r.directory.path).lineLimit(1).truncationMode(.middle)
+                        Button("Choose…") {
+                            let p = NSOpenPanel()
+                            p.canChooseDirectories = true
+                            p.canChooseFiles = false
+                            p.canCreateDirectories = true
+                            if p.runModal() == .OK, let u = p.url { r.folder = u.path }
+                        }
+                        if r.folder != nil { Button("Default") { r.folder = nil } }
+                    }
+                }
+            }
+            Text(r.summary(for: f)).font(.headline)
+            Group {
+                if f.interlaced && (r.height != nil || r.fps != nil) {
+                    Text("Scaled or rate-converted recordings of an interlaced project are written as progressive frames.")
+                }
+                if mixer.recording != nil { Text("Applies to the next recording.").foregroundStyle(.orange) }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Reset") { r = RecordSettings() }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") { RecordSettings.saved = r; dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+        .frame(width: 560)
     }
 }

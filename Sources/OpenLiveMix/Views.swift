@@ -72,7 +72,7 @@ extension CIImage {
 // MARK: - Main window
 
 enum Sheet: Identifiable {
-    case title(TitleInput), settings(Input), sources, stream, format
+    case title(TitleInput), settings(Input), sources, stream, format, record, addInput
     var id: String {
         switch self {
         case .title(let t): t.id.uuidString
@@ -80,6 +80,8 @@ enum Sheet: Identifiable {
         case .sources: "sources"
         case .stream: "stream"
         case .format: "format"
+        case .record: "record"
+        case .addInput: "addInput"
         }
     }
 }
@@ -111,6 +113,8 @@ struct ContentView: View {
             case .stream: StreamSheet().environmentObject(mixer)
             case .settings(let i): InputSettingsSheet(input: i).environmentObject(mixer)
             case .format: FormatSheet().environmentObject(mixer)
+            case .record: RecordSheet().environmentObject(mixer)
+            case .addInput: AddInputSheet().environmentObject(mixer)
             }
         }
     }
@@ -286,41 +290,96 @@ struct AudioButton: View {
 // MARK: - Audio
 
 struct AudioPanel: View {
+    @EnvironmentObject var mixer: Mixer
     @ObservedObject var audio: AudioMixer
+    @State private var devices: [AudioDevices.Device] = []
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("AUDIO MIXER").font(.caption.bold())
                 Spacer()
-                Toggle(isOn: $audio.monitor) { Image(systemName: "headphones") }.toggleStyle(.button).help("Monitor program audio on this Mac")
+                Picker("", selection: $audio.monitorDevice) {
+                    Text("Default output").tag(String?.none)
+                    ForEach(devices, id: \.uid) { Text($0.name).tag(Optional($0.uid)) }
+                }
+                .labelsHidden().frame(width: 150).controlSize(.small)
+                .disabled(mixer.recording != nil || mixer.streaming != nil)   // a device switch can change the Master sample rate mid-file
+                .help("Monitor output: where the headphones button and Solo play. Recording and streaming always use Master.")
+                Toggle(isOn: $audio.monitor) { Image(systemName: "headphones") }.toggleStyle(.button)
+                    .tint(audio.soloActive ? .yellow : nil)
+                    .help(audio.soloActive ? "Monitoring soloed strips" : "Monitor program audio on this Mac")
             }
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 6) {
-                    Strip(name: "Master", volume: $audio.masterVolume, level: audio.masterLevel, muted: .constant(false), tint: .red)
+                    Strip(name: "Master", volume: $audio.masterVolume, level: audio.masterLevel, muted: .constant(false), tint: .red) {
+                        Text(audio.soloActive ? "SOLO" : "").font(.system(size: 9, weight: .bold)).foregroundStyle(.yellow).frame(height: 40)
+                    }
                     Divider()
-                    ForEach(audio.channels) { ch in ChannelStrip(channel: ch) }
+                    ForEach(audio.channels) { ch in
+                        if let input = mixer.inputs.first(where: { $0.audio === ch }) { ChannelStrip(channel: ch, input: input) }
+                    }
                 }
             }
         }
         .padding(6)
         .background(Color(white: 0.12))
         .clipShape(RoundedRectangle(cornerRadius: 4))
+        .onAppear { devices = AudioDevices.outputs() }
     }
 }
 
 struct ChannelStrip: View {
     @ObservedObject var channel: AudioChannel
+    @ObservedObject var input: Input
+    @State private var eq = false
     var body: some View {
-        Strip(name: channel.name, volume: $channel.volume, level: channel.level, muted: $channel.muted, tint: .blue)
+        Strip(name: channel.name, volume: $channel.volume, level: channel.level, muted: $channel.muted, tint: .blue) {
+            HStack(spacing: 2) {
+                Button("S") { channel.solo.toggle() }.buttonStyle(MixButton(on: channel.solo, onColor: .yellow)).help("Solo: hear only this strip on the monitor")
+                Button("M") { input.settings.audio.toMaster.toggle() }
+                    .buttonStyle(MixButton(on: input.settings.audio.toMaster, onColor: .red)).help("Send to Master (program, recording, stream)")
+            }
+            Button("EQ") { eq = true }
+                .buttonStyle(MixButton(on: input.settings.audio.hasFX, onColor: .purple))
+                .help("Gain, pan, EQ, compressor")
+                .popover(isPresented: $eq, arrowEdge: .top) { AudioFXEditor(input: input).padding().frame(width: 380) }
+        }
     }
 }
 
-struct Strip: View {
+/// Strip FX popover (same values as Input Settings → Audio).
+struct AudioFXEditor: View {
+    @ObservedObject var input: Input
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(input.name).font(.headline)
+            HStack {
+                Toggle("Master", isOn: $input.settings.audio.toMaster)
+                Toggle("Audio follows video", isOn: $input.settings.audio.followVideo)
+            }
+            SliderRow("Gain dB", $input.settings.audio.gain, -24...24, digits: 1)
+            SliderRow("Pan L/R", $input.settings.audio.pan, -1...1)
+            Text("Equaliser").font(.subheadline.bold())
+            SliderRow("Low 120 Hz", $input.settings.audio.eqLow, -15...15, digits: 1)
+            SliderRow("Mid 1 kHz", $input.settings.audio.eqMid, -15...15, digits: 1)
+            SliderRow("High 8 kHz", $input.settings.audio.eqHigh, -15...15, digits: 1)
+            Toggle("Compressor", isOn: $input.settings.audio.compressor)
+            SliderRow("Threshold dB", $input.settings.audio.threshold, -60...0, digits: 0)
+            Button("Reset") {
+                let a = input.settings.audio
+                input.settings.audio = AudioFX(followVideo: a.followVideo, master: a.master)
+            }
+        }
+    }
+}
+
+struct Strip<Extra: View>: View {
     let name: String
     @Binding var volume: Float
     let level: Float
     @Binding var muted: Bool
     let tint: Color
+    @ViewBuilder var extra: () -> Extra
     var body: some View {
         VStack(spacing: 4) {
             Text(name).font(.system(size: 10)).lineLimit(1).frame(width: 64)
@@ -328,9 +387,10 @@ struct Strip: View {
                 Fader(value: $volume)
                 Meter(level: muted ? 0 : level)
             }
-            .frame(height: 150)
+            .frame(minHeight: 70, maxHeight: 150)
             Text("\(Int(volume * volume * 100))").font(.system(size: 10).monospacedDigit())
-            Button(muted ? "M" : "On") { muted.toggle() }.buttonStyle(MixButton(on: !muted, onColor: tint)).frame(width: 52)
+            Button(muted ? "Off" : "On") { muted.toggle() }.buttonStyle(MixButton(on: !muted, onColor: tint)).frame(width: 52).help("Mute")
+            extra().frame(width: 52)
         }
         .frame(width: 70)
     }
@@ -397,16 +457,20 @@ struct BottomBar: View {
         HStack(spacing: 8) {
             Button { sheet = .format } label: { Text(mixer.format.label).monospacedDigit() }
                 .buttonStyle(BarButton()).help("Project format: resolution, frame rate, scan")
-            AddInputMenu()
-            Button { toggleRecording() } label: {
-                HStack {
-                    Image(systemName: "record.circle")
-                    if let r = mixer.recording {
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in Text(Duration.seconds(r.elapsed).formatted(.time(pattern: .hourMinuteSecond))) }
-                    } else { Text("Record") }
+            Button { sheet = .addInput } label: { Label("Add Input", systemImage: "plus") }.buttonStyle(BarButton())
+            HStack(spacing: 2) {
+                Button { toggleRecording() } label: {
+                    HStack {
+                        Image(systemName: "record.circle")
+                        if let r = mixer.recording {
+                            TimelineView(.periodic(from: .now, by: 1)) { _ in Text(Duration.seconds(r.elapsed).formatted(.time(pattern: .hourMinuteSecond))) }
+                        } else { Text("Record") }
+                    }
                 }
+                .buttonStyle(BarButton(on: mixer.recording != nil, onColor: .red))
+                .help(RecordSettings.saved.summary(for: mixer.format))
+                Button { sheet = .record } label: { Image(systemName: "gearshape") }.buttonStyle(BarButton()).help("Recording settings")
             }
-            .buttonStyle(BarButton(on: mixer.recording != nil, onColor: .red))
 
             HStack(spacing: 2) {
                 Button { mixer.streaming == nil ? startStream() : mixer.stopStreaming() } label: {
@@ -484,61 +548,6 @@ struct BarButton: ButtonStyle {
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(on ? onColor : Color(white: configuration.isPressed ? 0.35 : 0.22))
             .clipShape(RoundedRectangle(cornerRadius: 4))
-    }
-}
-
-struct AddInputMenu: View {
-    @EnvironmentObject var mixer: Mixer
-    @State private var displays: [(id: CGDirectDisplayID, name: String)] = []
-    var body: some View {
-        Menu {
-            Menu("Screen Capture") {
-                ForEach(displays, id: \.id) { d in
-                    Button(d.name) { mixer.add(ScreenInput(displayID: d.id, name: d.name, fps: mixer.format.fps)) }
-                }
-            }
-            Menu("Camera") {
-                ForEach(Devices.cameras(), id: \.uniqueID) { d in
-                    Button(d.localizedName) { if let i = CameraInput(device: d) { mixer.add(i) } }
-                }
-            }
-            Menu("Microphone / Audio") {
-                ForEach(Devices.microphones(), id: \.uniqueID) { d in
-                    Button(d.localizedName) { if let i = MicInput(device: d, audioMixer: mixer.audio) { mixer.add(i) } }
-                }
-            }
-            Button("Video File…") {
-                for url in openPanel([.movie, .video, .mpeg4Movie, .quickTimeMovie]) { mixer.add(VideoInput(url: url, audioMixer: mixer.audio)) }
-            }
-            Button("Image…") {
-                for url in openPanel([.image]) { if let i = ImageInput(url: url) { mixer.add(i) } }
-            }
-            Menu("Title / Graphics") {
-                ForEach(TitleTemplate.presets, id: \.name) { t in Button(t.name) { mixer.add(TitleInput(template: t)) } }
-                Divider()
-                Button("Open Template…") {
-                    for url in openPanel([.json]) {
-                        if let data = try? Data(contentsOf: url), let t = try? JSONDecoder().decode(TitleTemplate.self, from: data) {
-                            mixer.add(TitleInput(template: t))
-                        }
-                    }
-                }
-            }
-            Menu("Color") {
-                ForEach([("Black", NSColor.black), ("White", .white), ("Green Screen", .green), ("Blue", .systemBlue)], id: \.0) { n, c in
-                    Button(n) { mixer.add(ColorInput(c, name: n)) }
-                }
-            }
-        } label: { Label("Add Input", systemImage: "plus") }
-        .onAppear {
-            // NSScreen, not ScreenCaptureKit: listing must not trigger the Screen Recording prompt at launch.
-            displays = NSScreen.screens.compactMap { sc in
-                (sc.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID).map { ($0, sc.localizedName) }
-            }
-        }
-        .menuStyle(.borderlessButton).fixedSize()
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(Color(white: 0.22)).clipShape(RoundedRectangle(cornerRadius: 4))
     }
 }
 

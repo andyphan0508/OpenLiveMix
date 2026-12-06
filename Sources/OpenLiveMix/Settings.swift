@@ -81,6 +81,61 @@ struct AudioFX: Codable, Equatable {
     var compressor = false
     var threshold = -20.0   // dB
     var followVideo = false // vMix "Audio Auto": on air ⇒ on, off air ⇒ muted
+    var master: Bool?       // routed to the Master bus; optional so older projects (no key) still decode
+    var toMaster: Bool { get { master ?? true } set { master = newValue } }
+    var hasFX: Bool { gain != 0 || eqLow != 0 || eqMid != 0 || eqHigh != 0 || compressor }
+}
+
+/// Recording output (vMix Settings → Recording). nil fields follow the project format.
+struct RecordSettings: Codable, Equatable {
+    var codec = Recorder.Codec.h264
+    var height: Int?            // output lines, width follows the project aspect
+    var fps: Double?            // ≤ project rate; lower rates drop frames
+    var videoMbps: Double?      // H.264/HEVC only; nil = automatic
+    var audioKbps = 192
+    var folder: String?         // nil = ~/Movies
+
+    static let heights = [2160, 1440, 1080, 720, 540, 360]
+    static let audioRates = [128, 192, 256, 320]
+
+    static var saved: RecordSettings {
+        get {
+            if let d = UserDefaults.standard.data(forKey: "recordSettings"), let s = try? JSONDecoder().decode(Self.self, from: d) { return s }
+            var s = RecordSettings()   // first run: keep the codec picked in the old Format sheet
+            if let c = UserDefaults.standard.string(forKey: "recordCodec").flatMap(Recorder.Codec.init(rawValue:)) { s.codec = c }
+            return s
+        }
+        set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: "recordSettings") }
+    }
+
+    func size(for f: VideoFormat) -> (w: Int, h: Int) {
+        guard let h = height, h != f.height else { return (f.width, f.height) }
+        return (Int((Double(h) * Double(f.width) / Double(f.height) / 2).rounded()) * 2, h)
+    }
+
+    /// Exact output rate (NTSC rates as /1.001), never above the project rate.
+    func rate(for f: VideoFormat) -> Double {
+        guard let r = fps else { return f.exactFPS }
+        return min(VideoFormat(fps: r).exactFPS, f.exactFPS)
+    }
+
+    /// Average video bitrate in bits/s.
+    func bitrate(for f: VideoFormat) -> Int {
+        if let m = videoMbps { return Int(m * 1_000_000) }
+        let (w, h) = size(for: f)
+        return Int(Double(w * h) * rate(for: f) * (codec == .hevc ? 0.15 : 0.25))   // ≈15 Mbps at 1080p30 for H.264
+    }
+
+    var directory: URL {
+        folder.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
+    }
+
+    func summary(for f: VideoFormat) -> String {
+        let (w, h) = size(for: f)
+        let rate = VideoFormat.rateLabel(fps.map { min($0, f.fps) } ?? f.fps)
+        let br = codec == .h264 || codec == .hevc ? String(format: " · %.1f Mbps", Double(bitrate(for: f)) / 1e6) : ""
+        return "\(codec.rawValue) · \(w)×\(h) · \(rate) fps\(br) · AAC \(audioKbps) kbps"
+    }
 }
 
 struct InputSettings: Codable, Equatable {

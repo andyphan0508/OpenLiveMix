@@ -310,9 +310,9 @@ final class Mixer: ObservableObject {
 
     // MARK: output
 
-    func startRecording(to url: URL, codec: Recorder.Codec = Recorder.Codec(rawValue: UserDefaults.standard.string(forKey: "recordCodec") ?? "") ?? .h264) throws {
+    func startRecording(to url: URL, settings: RecordSettings = .saved) throws {
         guard recording == nil else { return }
-        let r = try Recorder(url: url, format: format, codec: codec, audioFormat: audio.masterFormat)
+        let r = try Recorder(url: url, format: format, settings: settings, audioFormat: audio.masterFormat)
         recording = r
         sync { $0.recorder = r }
     }

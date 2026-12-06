@@ -8,7 +8,7 @@ private func hostCMTime(_ t: Double) -> CMTime { CMTime(seconds: t, preferredTim
 
 /// Records Program (hardware H.264/HEVC, or ProRes) + master audio (AAC) to a .mov. Video and audio share the host clock.
 final class Recorder {
-    enum Codec: String, CaseIterable {
+    enum Codec: String, CaseIterable, Codable {
         case h264 = "H.264", hevc = "HEVC (H.265)", prores = "ProRes 422", proresHQ = "ProRes 422 HQ"
         var type: AVVideoCodecType {
             switch self { case .h264: .h264; case .hevc: .hevc; case .prores: .proRes422; case .proresHQ: .proRes422HQ }
@@ -25,32 +25,51 @@ final class Recorder {
     private let queue = DispatchQueue(label: "recorder")
     private var startTime: Double?
 
-    init(url: URL, format: VideoFormat, codec: Codec, audioFormat: AVAudioFormat) throws {
+    private let outSize: (w: Int, h: Int)
+    private let scale: Bool
+    private let interval: Double?   // set when frames are dropped to reach a lower rate
+    private var nextFrame: Double?
+
+    init(url: URL, format: VideoFormat, settings: RecordSettings, audioFormat: AVAudioFormat) throws {
         self.url = url
+        let codec = settings.codec
+        let size = settings.size(for: format), rate = settings.rate(for: format)
+        outSize = size
+        scale = size.w != format.width || size.h != format.height
+        interval = rate < format.exactFPS - 0.01 ? 1 / rate : nil
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        var video: [String: Any] = [AVVideoCodecKey: codec.type, AVVideoWidthKey: format.width, AVVideoHeightKey: format.height]
+        var video: [String: Any] = [AVVideoCodecKey: codec.type, AVVideoWidthKey: size.w, AVVideoHeightKey: size.h]
         if codec == .h264 || codec == .hevc {
-            let bitsPerPixel = codec == .h264 ? 0.25 : 0.15   // ≈15 Mbps at 1080p30 for H.264
             video[AVVideoCompressionPropertiesKey] = [
-                AVVideoAverageBitRateKey: Int(Double(format.width * format.height) * format.exactFPS * bitsPerPixel),
-                AVVideoExpectedSourceFrameRateKey: format.exactFPS,
-                AVVideoMaxKeyFrameIntervalKey: Int(format.exactFPS * 2),
+                AVVideoAverageBitRateKey: settings.bitrate(for: format),
+                // Hard ceiling too: the average alone overshoots on busy pictures (noise, confetti, LED walls).
+                kVTCompressionPropertyKey_DataRateLimits as String: [settings.bitrate(for: format) / 8 * 3 / 2, 1] as [Int],
+                AVVideoExpectedSourceFrameRateKey: rate,
+                AVVideoMaxKeyFrameIntervalKey: Int(rate * 2),
             ]
         }
         // AVAssetWriterInput raises an ObjC exception on unsupported settings; check first.
         guard writer.canApply(outputSettings: video, forMediaType: .video) else {
-            throw SettingsError(errorDescription: "\(codec.rawValue) at \(format.width)×\(format.height) is not supported on this Mac.")
+            throw SettingsError(errorDescription: "\(codec.rawValue) at \(size.w)×\(size.h) is not supported on this Mac.")
         }
         videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: video)
         videoIn.expectsMediaDataInRealTime = true
-        audioIn = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+        let audio: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: audioFormat.sampleRate,
             AVNumberOfChannelsKey: min(2, audioFormat.channelCount),
-            AVEncoderBitRateKey: 192_000,
-        ])
+            AVEncoderBitRateKey: settings.audioKbps * 1000,
+        ]
+        guard writer.canApply(outputSettings: audio, forMediaType: .audio) else {
+            throw SettingsError(errorDescription: "AAC at \(settings.audioKbps) kbps is not supported for this audio format.")
+        }
+        audioIn = AVAssetWriterInput(mediaType: .audio, outputSettings: audio)
         audioIn.expectsMediaDataInRealTime = true
-        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoIn, sourcePixelBufferAttributes: nil)
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoIn, sourcePixelBufferAttributes: scale ? [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: size.w, kCVPixelBufferHeightKey as String: size.h,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+        ] : nil)
         writer.add(videoIn)
         writer.add(audioIn)
     }
@@ -59,14 +78,26 @@ final class Recorder {
 
     func appendVideo(_ pb: CVPixelBuffer, at t: Double) {
         queue.async { [self] in
+            if let iv = interval {   // lower rate: keep the frame closest to each output tick
+                if let n = nextFrame, t < n - iv / 4 { return }
+                nextFrame = max((nextFrame ?? t) + iv, t)
+            }
             if startTime == nil {
                 guard writer.startWriting() else { return }
                 writer.startSession(atSourceTime: hostCMTime(t))
                 startTime = t
             }
-            if writer.status == .writing, videoIn.isReadyForMoreMediaData {
-                adaptor.append(pb, withPresentationTime: hostCMTime(t))
+            guard writer.status == .writing, videoIn.isReadyForMoreMediaData else { return }
+            var frame = pb
+            if scale {
+                var out: CVPixelBuffer?
+                guard let pool = adaptor.pixelBufferPool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess, let out else { return }
+                let size = CGSize(width: outSize.w, height: outSize.h)
+                let img = CIImage(cvPixelBuffer: pb).fitted(to: size).composited(over: CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: size)))
+                GPU.context.render(img, to: out)
+                frame = out
             }
+            adaptor.append(frame, withPresentationTime: hostCMTime(t))
         }
     }
 

@@ -1,3 +1,4 @@
+import SwiftUI
 import AVFoundation
 import AppKit
 import CoreImage
@@ -295,7 +296,45 @@ enum SelfTest {
         tone.audio?.muted = true
         try? await Task.sleep(for: .seconds(0.4))
         c(mixer.audio.masterLevel < 0.05, "mute silences master")
+
+        // Solo a muted strip (pre-listen): the solo bus carries it, Master stays silent. Monitor forced off so the speakers stay quiet.
+        var soloLevel: Float = 0
+        mixer.audio.soloBus.installTap(onBus: 0, bufferSize: 1024, format: nil) { b, _ in let l = AudioMixer.peak(b); DispatchQueue.main.async { soloLevel = l } }
+        tone.audio?.solo = true
+        mixer.audio.monitor = false
+        try? await Task.sleep(for: .seconds(0.5))
+        c(mixer.audio.soloActive && soloLevel > 0.5 && mixer.audio.masterLevel < 0.05,
+          "solo pre-listens a muted strip (solo bus \(soloLevel), master \(mixer.audio.masterLevel))")
+        c(mixer.audio.master.destination(forMixer: mixer.audio.engine.mainMixerNode, bus: 0)?.volume == 0, "while soloed the monitor hears the solo bus only")
+        tone.audio?.solo = false
+        mixer.audio.soloBus.removeTap(onBus: 0)
+        c(!mixer.audio.soloActive && !mixer.audio.monitor && tone.audio?.soloSend?.volume == 0, "solo off restores the monitor (off)")
         tone.audio?.muted = false
+
+        let green = ColorInput(AddInputSheet.srgb(Color(nsColor: AddInputSheet.swatches[2].1)), name: "g")
+        c(green.source.uppercased().hasPrefix("#00FF00"), "Green Screen swatch is #00FF00 (\(green.source))")
+
+        // Monitor device switch (monitor is off: no sound). The system default must work; an unknown device falls back to it.
+        if let dev = AudioDevices.outputs().first(where: { $0.id == AudioDevices.defaultOutput() }) {
+            mixer.audio.monitorDevice = dev.uid
+            try? await Task.sleep(for: .seconds(0.8))
+            c(mixer.audio.engine.isRunning && mixer.audio.masterLevel > 0.5, "monitor device switch keeps the engine and Master running (\(dev.name))")
+            mixer.audio.monitorDevice = "no-such-device"
+            try? await Task.sleep(for: .seconds(0.8))
+            c(mixer.audio.engine.isRunning && mixer.audio.masterLevel > 0.5, "unknown monitor device falls back to the default output")
+            mixer.audio.monitorDevice = nil
+            try? await Task.sleep(for: .seconds(0.5))
+        }
+
+        _ = mixer.perform("AudioBusOff", ["input": "1", "value": "M"])
+        try? await Task.sleep(for: .seconds(0.4))
+        c(!tone.settings.audio.toMaster && mixer.audio.masterLevel < 0.05 && (tone.audio?.level ?? 0) > 0.5,
+          "AudioBusOff M: strip still metered, Master silent (master \(mixer.audio.masterLevel))")
+        _ = mixer.perform("AudioBusOn", ["input": "1", "value": "M"])
+        try? await Task.sleep(for: .seconds(0.4))
+        c(mixer.audio.masterLevel > 0.5, "AudioBusOn M restores Master")
+        let legacy = try? JSONDecoder().decode(AudioFX.self, from: Data(#"{"gain":0,"pan":0,"eqLow":0,"eqMid":0,"eqHigh":0,"compressor":false,"threshold":-20,"followVideo":false}"#.utf8))
+        c(legacy?.toMaster == true, "older projects (no master key) decode with Master on")
 
         let mov = dir.appendingPathComponent("record-test.mov")
         try? FileManager.default.removeItem(at: mov)
@@ -307,6 +346,31 @@ enum SelfTest {
         let a = (try? await asset.loadTracks(withMediaType: .audio).count) ?? 0
         let d = (try? await asset.load(.duration).seconds) ?? 0
         c(v == 1 && a == 1 && abs(d - 2) < 0.5, "recording has video+audio, ~2 s (v\(v) a\(a) \(String(format: "%.2f", d))s)")
+
+        // Record settings: 1080p30 project → 1280×720 at 25 fps, 4 Mbps, AAC 128 kbps.
+        let mov2 = dir.appendingPathComponent("record-720p25.mov")
+        try? FileManager.default.removeItem(at: mov2)
+        for codec in Recorder.Codec.allCases {
+            let u = dir.appendingPathComponent("codec-check.mov")
+            try? FileManager.default.removeItem(at: u)
+            var cs = RecordSettings(codec: codec)
+            cs.videoMbps = 20
+            c((try? Recorder(url: u, format: mixer.format, settings: cs, audioFormat: mixer.audio.masterFormat)) != nil, "recorder accepts \(codec.rawValue) settings")
+        }
+        let noise = NoiseInput(name: "Noise", kind: .color)   // incompressible, so the encoder has to use its bitrate
+        mixer.add(noise)
+        mixer.setProgram(noise.id)
+        let rs = RecordSettings(codec: .h264, height: 720, fps: 25, videoMbps: 4, audioKbps: 128)
+        c(rs.summary(for: mixer.format) == "H.264 · 1280×720 · 25 fps · 4.0 Mbps · AAC 128 kbps", "record summary (\(rs.summary(for: mixer.format)))")
+        do { try mixer.startRecording(to: mov2, settings: rs) } catch { c(false, "start 720p25 recording: \(error)"); return fails }
+        try? await Task.sleep(for: .seconds(3))
+        await withCheckedContinuation { cont in mixer.stopRecording { _ in cont.resume() } }
+        if let track = try? await AVURLAsset(url: mov2).loadTracks(withMediaType: .video).first,
+           let (size, fps, rate) = try? await track.load(.naturalSize, .nominalFrameRate, .estimatedDataRate) {
+            c(size == CGSize(width: 1280, height: 720), "recording scaled to 1280×720 (\(size))")
+            c(abs(fps - 25) < 2, "recording rate ≈25 fps (\(fps))")
+            c(rate > 2.5e6 && rate < 6e6, "recording bitrate near 4 Mbps (\(Int(rate / 1000)) kbps)")
+        } else { c(false, "720p25 recording has a video track") }
 
         tone.audio?.volume = 0.5
         tone.audio?.muted = true
@@ -337,5 +401,14 @@ enum SelfTest {
         GPU.context.render(img, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: x, y: mixer.format.height - y - 1, width: 1, height: 1),
                            format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
         return px.prefix(3).map(Int.init)
+    }
+}
+
+/// Fresh random pixels every frame (self-test only).
+final class NoiseInput: Input {
+    override func frame(at t: CFTimeInterval) -> CIImage? {
+        CIFilter(name: "CIRandomGenerator")!.outputImage!
+            .transformed(by: .init(translationX: CGFloat.random(in: 0...1000), y: CGFloat.random(in: 0...1000)))
+            .cropped(to: CGRect(x: 0, y: 0, width: 1920, height: 1080))
     }
 }

@@ -1,5 +1,6 @@
 import AVFoundation
 import MediaToolbox
+import CoreAudio
 import os
 
 /// Lock-protected circular float buffer between a producer (capture/tap thread) and the engine's render thread.
@@ -49,13 +50,21 @@ final class AudioRing {
     }
 }
 
-/// One mixer strip: source node (pulls from the ring) → EQ (+gain) → compressor → strip mixer (volume/mute/pan, metered) → master.
+/// One mixer strip: source node (pulls from the ring) → EQ (+gain) → compressor → strip mixer (volume/mute/pan, metered)
+/// → Master bus (program: record/stream) and → Solo bus (monitor only).
 final class AudioChannel: ObservableObject, Identifiable {
     let id = UUID()
     @Published var name: String
     @Published var volume: Float = 1 { didSet { apply() } }
-    @Published var muted = false { didSet { apply() } }
+    @Published var muted = false { didSet { route() } }
     @Published var level: Float = 0
+    /// vMix Solo: the monitor (headphones) hears only soloed strips; Master output is unchanged.
+    @Published var solo = false { didSet { mixer?.updateSolo() } }
+    /// Routed to the Master bus (from AudioFX.toMaster).
+    @Published private(set) var toMaster = true
+    weak var mixer: AudioMixer?
+    var masterSend: AVAudioMixingDestination?
+    var soloSend: AVAudioMixingDestination?
     let ring: AudioRing
     let source: AVAudioSourceNode
     let strip = AVAudioMixerNode()
@@ -74,9 +83,17 @@ final class AudioChannel: ObservableObject, Identifiable {
         }
     }
 
-    func apply() { strip.outputVolume = muted ? 0 : volume * volume }  // squared: slider feels like a fader
+    /// Fader only; mute is on the Master send so a muted strip can still be soloed (pre-listen before going on air).
+    func apply() { strip.outputVolume = volume * volume }  // squared: slider feels like a fader
+
+    func route() {
+        masterSend?.volume = toMaster && !muted ? 1 : 0
+        soloSend?.volume = solo ? 1 : 0
+    }
 
     func apply(_ fx: AudioFX) {
+        toMaster = fx.toMaster
+        route()
         eq.globalGain = Float(fx.gain)
         let bands: [(AVAudioUnitEQFilterType, Float, Double)] = [(.lowShelf, 120, fx.eqLow), (.parametric, 1000, fx.eqMid), (.highShelf, 8000, fx.eqHigh)]
         for (b, (type, freq, gain)) in zip(eq.bands, bands) {
@@ -95,7 +112,15 @@ final class AudioChannel: ObservableObject, Identifiable {
 final class AudioMixer: ObservableObject {
     let engine = AVAudioEngine()
     let master = AVAudioMixerNode()
+    /// Sum of soloed strips; replaces Master on the monitor while anything is soloed.
+    let soloBus = AVAudioMixerNode()
     @Published var channels: [AudioChannel] = []
+    @Published private(set) var soloActive = false
+    private var monitorBeforeSolo = false
+    /// Monitor output device (CoreAudio UID); nil = system default.
+    @Published var monitorDevice = UserDefaults.standard.string(forKey: "monitorDevice") {
+        didSet { UserDefaults.standard.set(monitorDevice, forKey: "monitorDevice"); applyMonitorDevice() }
+    }
     @Published var masterVolume: Float = 1 { didSet { master.outputVolume = masterVolume * masterVolume } }
     @Published var masterLevel: Float = 0
     /// Hear the program mix on this Mac's output. Off by default to avoid mic feedback.
@@ -106,8 +131,11 @@ final class AudioMixer: ObservableObject {
 
     init() {
         engine.attach(master)
-        engine.connect(master, to: engine.mainMixerNode, format: nil)
+        engine.attach(soloBus)
+        engine.connect(master, to: engine.mainMixerNode, fromBus: 0, toBus: 0, format: nil)
+        engine.connect(soloBus, to: engine.mainMixerNode, fromBus: 0, toBus: 1, format: nil)
         engine.mainMixerNode.outputVolume = 0
+        updateSolo()
         master.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buf, when in
             guard let self else { return }
             let lvl = Self.peak(buf)
@@ -117,7 +145,7 @@ final class AudioMixer: ObservableObject {
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
         ) { [weak self] _ in DispatchQueue.main.async { try? self?.engine.start() } }
-        try? engine.start()
+        if monitorDevice != nil { applyMonitorDevice() } else { try? engine.start() }   // nil: follow the system output
     }
 
     var masterFormat: AVAudioFormat { master.outputFormat(forBus: 0) }
@@ -128,8 +156,13 @@ final class AudioMixer: ObservableObject {
         engine.connect(ch.source, to: ch.eq, format: format)
         engine.connect(ch.eq, to: ch.compressor, format: format)
         engine.connect(ch.compressor, to: ch.strip, format: format)
+        ch.mixer = self
+        let mb = master.nextAvailableInputBus, sb = soloBus.nextAvailableInputBus
+        engine.connect(ch.strip, to: [AVAudioConnectionPoint(node: master, bus: mb), AVAudioConnectionPoint(node: soloBus, bus: sb)],
+                       fromBus: 0, format: nil)
+        ch.masterSend = ch.strip.destination(forMixer: master, bus: mb)
+        ch.soloSend = ch.strip.destination(forMixer: soloBus, bus: sb)
         ch.apply(AudioFX())
-        engine.connect(ch.strip, to: master, format: nil)
         ch.strip.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak ch] buf, _ in
             let lvl = Self.peak(buf)
             DispatchQueue.main.async { ch?.level = lvl }
@@ -144,6 +177,36 @@ final class AudioMixer: ObservableObject {
         ch.strip.removeTap(onBus: 0)
         for n in [ch.source, ch.eq, ch.compressor, ch.strip] { engine.detach(n) }
         channels.removeAll { $0 === ch }
+        updateSolo()
+    }
+
+    func updateSolo() {
+        let any = channels.contains { $0.solo }
+        channels.forEach { $0.route() }
+        master.destination(forMixer: engine.mainMixerNode, bus: 0)?.volume = any ? 0 : 1
+        soloBus.destination(forMixer: engine.mainMixerNode, bus: 1)?.volume = any ? 1 : 0
+        // Solo is for listening: turn the monitor on, and back to how it was when the last solo clears (mics + speakers = feedback).
+        if any && !soloActive { monitorBeforeSolo = monitor; monitor = true }
+        if !any && soloActive { monitor = monitorBeforeSolo }
+        if soloActive != any { soloActive = any }
+    }
+
+    /// Points the engine's output (monitor) at the chosen device. That device clocks the whole engine, so Master
+    /// (recording, streaming) stops with it: a device that will not start falls back to the system default.
+    private func applyMonitorDevice() {
+        guard let unit = engine.outputNode.audioUnit else { return }
+        func start(on device: AudioDeviceID) -> Bool {
+            engine.stop()
+            var id = device
+            guard id != 0, AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                                &id, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr else { return false }
+            return (try? engine.start()) != nil
+        }
+        let chosen = monitorDevice.flatMap { uid in AudioDevices.outputs().first { $0.uid == uid }?.id }   // unplugged → default
+        if start(on: chosen ?? AudioDevices.defaultOutput()) { return }
+        NSLog("Monitor output \(monitorDevice ?? "default") would not start; using the system default")
+        _ = start(on: AudioDevices.defaultOutput())
+        if chosen != nil { DispatchQueue.main.async { self.monitorDevice = nil } }   // picker shows what is really used
     }
 
     /// Peak level mapped to 0…1 over a -60…0 dBFS range.
@@ -221,5 +284,40 @@ extension AVAudioPCMBuffer {
                                                              flags: 0, bufferList: audioBufferList) == noErr
         else { return nil }
         return sb
+    }
+}
+
+/// CoreAudio output devices, for the monitor (headphones) output picker.
+enum AudioDevices {
+    struct Device: Hashable { let id: AudioDeviceID; let uid: String; let name: String }
+
+    static func outputs() -> [Device] {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.compactMap { id in
+            var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+            var n: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &n) == noErr, n > 0,
+                  let uid = string(id, kAudioDevicePropertyDeviceUID), let name = string(id, kAudioObjectPropertyName) else { return nil }
+            return Device(id: id, uid: uid, name: name)
+        }
+    }
+
+    static func defaultOutput() -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(0), size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id)
+        return id
+    }
+
+    private static func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr, let v = value else { return nil }
+        return v.takeRetainedValue() as String
     }
 }
